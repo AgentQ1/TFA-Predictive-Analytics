@@ -1,0 +1,27 @@
+# R files
+.Rhistory
+.RData
+.Rproj.user
+*.Rproj
+
+# Data files (Excel)
+*.xlsx
+*.xls
+
+# Output files
+*.rds
+*.csv
+
+# Plots/Visualizations (optional - remove if you want to commit them)
+# visualizations/
+
+# HTML reports
+*.html
+
+# System files
+.DS_Store
+Thumbs.db
+
+# RMarkdown temporary files
+*_cache/
+*_files/

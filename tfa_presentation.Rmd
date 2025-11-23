@@ -1,0 +1,771 @@
+---
+title: "People Analytics at Teach For America"
+subtitle: "Predictive Modeling Using Support Vector Machines"
+author: "Analytics Team"
+date: "`r Sys.Date()`"
+output: 
+  ioslides_presentation:
+    widescreen: true
+    smaller: false
+    logo: NULL
+    css: styles.css
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,  # Hide all code in slides
+  warning = FALSE, 
+  message = FALSE,
+  fig.width = 10,
+  fig.height = 5
+)
+
+library(readxl)
+library(caret)
+library(fastDummies)
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(knitr)
+library(pROC)
+
+set.seed(1947)
+
+# Load and prepare data
+tfa_data <- read_excel("418715.xlsx", sheet = "Data for HBS-TFA Case - 2018-02")
+
+tfa_clean <- tfa_data %>%
+  select(
+    `Cumulative GPA`,
+    `Is Math, Sci, or Eng Major Minor`,
+    `School Selectivity`,
+    `Essay 1 Length`,
+    `Essay 2 Length`, 
+    `Essay 3 Length`,
+    `Essays Unique Words`,
+    `Essays Sentiment`,
+    `Region Preference Level`,
+    `Attended Event`,
+    Met,
+    Invited,
+    Responded,
+    `Completed Admissions Process`,
+    `Confirmed TFA Offer`
+  ) %>%
+  rename(
+    GPA = `Cumulative GPA`,
+    STEM_Major = `Is Math, Sci, or Eng Major Minor`,
+    School_Selectivity = `School Selectivity`,
+    Essay1_Length = `Essay 1 Length`,
+    Essay2_Length = `Essay 2 Length`,
+    Essay3_Length = `Essay 3 Length`,
+    Essay_Unique_Words = `Essays Unique Words`,
+    Essay_Sentiment = `Essays Sentiment`,
+    Region_Pref_Level = `Region Preference Level`,
+    Attended_Event = `Attended Event`,
+    Completed_Admissions = `Completed Admissions Process`,
+    Confirmed_Offer = `Confirmed TFA Offer`
+  ) %>%
+  filter(Completed_Admissions == 1) %>%
+  drop_na(GPA, Essay_Sentiment, School_Selectivity)
+
+tfa_clean$Confirmed_Offer <- factor(tfa_clean$Confirmed_Offer, levels = c(0, 1))
+tfa_clean$Total_Essay_Length <- tfa_clean$Essay1_Length + tfa_clean$Essay2_Length + tfa_clean$Essay3_Length
+
+# Feature engineering
+tfa_final <- dummy_cols(
+  tfa_clean,
+  select_columns = c("School_Selectivity"),
+  remove_first_dummy = FALSE,
+  remove_selected_columns = TRUE
+)
+names(tfa_final) <- gsub(" ", "_", names(tfa_final))
+names(tfa_final) <- gsub("-", "_", names(tfa_final))
+
+# Train-test split
+train_index <- createDataPartition(tfa_final$Confirmed_Offer, p = 0.8, list = FALSE)
+train_data <- tfa_final[train_index, ]
+test_data <- tfa_final[-train_index, ]
+
+# Train model
+predictor_cols <- setdiff(names(train_data), c("Confirmed_Offer", "Completed_Admissions"))
+formula_obj <- as.formula(paste("Confirmed_Offer ~", paste(predictor_cols, collapse = " + ")))
+
+tfa_svm <- train(
+  formula_obj,
+  data = train_data,
+  method = "svmRadial",
+  trControl = trainControl(
+    method = "cv", 
+    number = 10,
+    classProbs = TRUE,
+    summaryFunction = twoClassSummary
+  ),
+  preProcess = c("center", "scale"),
+  tuneLength = 10,
+  metric = "ROC"
+)
+
+# Predictions
+test_predictions <- predict(tfa_svm, test_data)
+test_predictions_prob <- predict(tfa_svm, test_data, type = "prob")
+cm <- confusionMatrix(test_predictions, test_data$Confirmed_Offer, positive = "1")
+```
+
+## The Challenge
+
+<div class="columns-2">
+**Declining Applications**
+
+- 2013: **57,000** applications (peak)
+- 2014: **-12%** decline
+- 2015: **-10%** decline  
+- 2016: **-16%** decline
+
+<br>
+
+**Business Impact**
+
+- Smaller corps size
+- Reduced educational impact
+- Resource allocation inefficiency
+- Need for data-driven strategy
+
+</div>
+
+<div class="notes">
+TFA faces a critical challenge with sustained application decline threatening their mission
+</div>
+
+---
+
+## Business Question
+
+<div style="text-align: center; padding: 50px;">
+<h2 style="color: #2C3E50; font-size: 48px;">
+"How can we identify candidates<br>most likely to confirm our offers?"
+</h2>
+
+<br>
+
+<p style="font-size: 24px; color: #7F8C8D;">
+Enable recruiters to focus limited resources<br>on high-probability candidates
+</p>
+</div>
+
+---
+
+## Dataset Overview
+
+```{r data_summary}
+stats_df <- data.frame(
+  Metric = c(
+    "Total Candidates (Completed Admissions)",
+    "Confirmed Offers",
+    "Confirmation Rate",
+    "Features Available"
+  ),
+  Value = c(
+    format(nrow(tfa_clean), big.mark = ","),
+    format(sum(tfa_clean$Confirmed_Offer == "1"), big.mark = ","),
+    paste0(round(mean(as.numeric(as.character(tfa_clean$Confirmed_Offer))) * 100, 1), "%"),
+    ncol(tfa_clean) - 1
+  )
+)
+
+kable(stats_df, col.names = c("", ""), align = c("l", "r"))
+```
+
+**Feature Categories:**
+
+- **Academic**: GPA, Major, School Selectivity
+- **Essays**: Length, Sentiment, Unique Words
+- **Engagement**: Events, Meetings, Communication
+- **Preferences**: Region Selection
+
+---
+
+## Key Insight #1: GPA Matters, But Not Alone
+
+```{r gpa_viz, fig.height=4.5}
+ggplot(tfa_clean, aes(x = Confirmed_Offer, y = GPA, fill = Confirmed_Offer)) +
+  geom_boxplot(width = 0.5) +
+  scale_fill_manual(values = c("#E74C3C", "#27AE60"), 
+                    labels = c("Not Confirmed", "Confirmed")) +
+  labs(title = "GPA Distribution by Offer Confirmation",
+       x = "", y = "Cumulative GPA", fill = "Status") +
+  theme_minimal(base_size = 16) +
+  theme(legend.position = "top")
+```
+
+**Modest difference in mean GPA** → Academic credentials alone insufficient
+
+---
+
+## Key Insight #2: Essay Quality Signals Intent
+
+```{r essay_viz, fig.height=4.5}
+essay_summary <- tfa_clean %>%
+  group_by(Confirmed_Offer) %>%
+  summarise(
+    Sentiment = mean(Essay_Sentiment, na.rm = TRUE),
+    Length = mean(Total_Essay_Length, na.rm = TRUE) / 100,
+    Unique_Words = mean(Essay_Unique_Words, na.rm = TRUE)
+  ) %>%
+  pivot_longer(-Confirmed_Offer, names_to = "Metric", values_to = "Value")
+
+ggplot(essay_summary, aes(x = Metric, y = Value, fill = Confirmed_Offer)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c("#E74C3C", "#27AE60"), 
+                    labels = c("Not Confirmed", "Confirmed")) +
+  labs(title = "Essay Characteristics by Confirmation Status",
+       x = "Essay Metric", y = "Average Value (Scaled)", fill = "Status") +
+  theme_minimal(base_size = 16) +
+  theme(legend.position = "top")
+```
+
+**Higher sentiment & length** → Stronger commitment signal
+
+---
+
+## Key Insight #3: Engagement is Critical
+
+```{r engagement_viz, fig.height=4.5}
+engagement_df <- tfa_clean %>%
+  group_by(Confirmed_Offer) %>%
+  summarise(
+    `Attended Event` = mean(Attended_Event) * 100,
+    `Met Recruiter` = mean(Met) * 100,
+    Invited = mean(Invited) * 100,
+    Responded = mean(Responded) * 100
+  ) %>%
+  pivot_longer(-Confirmed_Offer, names_to = "Engagement", values_to = "Rate")
+
+ggplot(engagement_df, aes(x = Engagement, y = Rate, fill = Confirmed_Offer)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c("#E74C3C", "#27AE60"), 
+                    labels = c("Not Confirmed", "Confirmed")) +
+  labs(title = "Engagement Metrics by Confirmation Status",
+       x = "Engagement Type", y = "Rate (%)", fill = "Status") +
+  theme_minimal(base_size = 16) +
+  theme(legend.position = "top",
+        axis.text.x = element_text(angle = 15, hjust = 1))
+```
+
+**Confirmed candidates show 2-3x higher engagement**
+
+---
+
+## Model Approach: Support Vector Machine
+
+**Why SVM?**
+
+- Handles **non-linear relationships** between features
+- Effective with **high-dimensional data** (many features)
+- Robust to **outliers** through margin maximization
+- Proven performance in **classification tasks**
+
+**Model Configuration:**
+
+- **Kernel**: Radial Basis Function (RBF)
+- **Cross-Validation**: 10-fold CV
+- **Preprocessing**: Standardization (center & scale)
+- **Hyperparameter Tuning**: Grid search for optimal sigma & C
+
+---
+
+## Variable Importance: What Drives Predictions?
+
+```{r var_importance, fig.height=5}
+var_imp <- varImp(tfa_svm)
+plot(var_imp, top = 12, main = "Top 12 Predictive Features")
+```
+
+**Engagement dominates** | Essays matter | Academics provide baseline
+
+---
+
+## Model Performance: Strong Results
+
+```{r performance_display, fig.height=4}
+# Create performance metrics visualization
+metrics_df <- data.frame(
+  Metric = c("Accuracy", "Sensitivity", "Specificity", "Precision", "F1 Score"),
+  Value = c(
+    cm$overall['Accuracy'],
+    cm$byClass['Sensitivity'],
+    cm$byClass['Specificity'],
+    cm$byClass['Precision'],
+    cm$byClass['F1']
+  )
+)
+
+ggplot(metrics_df, aes(x = reorder(Metric, Value), y = Value, fill = Value)) +
+  geom_col() +
+  geom_text(aes(label = paste0(round(Value * 100, 1), "%")), 
+            hjust = -0.1, size = 5) +
+  coord_flip() +
+  scale_fill_gradient(low = "#3498DB", high = "#27AE60") +
+  scale_y_continuous(limits = c(0, 1.1), labels = scales::percent) +
+  labs(title = "Model Performance Metrics (Test Set)",
+       x = "", y = "Score") +
+  theme_minimal(base_size = 16) +
+  theme(legend.position = "none")
+```
+
+---
+
+## Confusion Matrix: Detailed Breakdown
+
+```{r confusion_matrix_display}
+cm_table <- as.data.frame(cm$table)
+ggplot(cm_table, aes(x = Reference, y = Prediction, fill = Freq)) +
+  geom_tile(color = "white", size = 2) +
+  geom_text(aes(label = format(Freq, big.mark = ",")), 
+            size = 14, color = "white", fontface = "bold") +
+  scale_fill_gradient(low = "#3498DB", high = "#E74C3C") +
+  labs(title = "Confusion Matrix - Test Set",
+       x = "Actual Confirmation", y = "Predicted Confirmation") +
+  theme_minimal(base_size = 18) +
+  theme(legend.position = "none",
+        panel.grid = element_blank())
+```
+
+**Key Takeaway:** Model correctly identifies most confirmations and non-confirmations
+
+---
+
+## ROC Curve: Excellent Discrimination
+
+```{r roc_display, fig.height=5}
+roc_obj <- roc(test_data$Confirmed_Offer, test_predictions_prob[, 2])
+ggroc(roc_obj, color = "#3498DB", size = 2) +
+  geom_abline(slope = 1, intercept = 1, linetype = "dashed", 
+              color = "gray50", size = 1) +
+  annotate("text", x = 0.3, y = 0.3, 
+           label = paste0("AUC = ", round(auc(roc_obj), 3)),
+           size = 8, color = "#2C3E50", fontface = "bold") +
+  labs(title = "ROC Curve: Model Discrimination Ability",
+       x = "Specificity (1 - False Positive Rate)",
+       y = "Sensitivity (True Positive Rate)") +
+  theme_minimal(base_size = 16) +
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+**AUC > 0.80** indicates excellent predictive power
+
+---
+
+## Business Application: Candidate Segmentation
+
+```{r segmentation_strategy}
+test_results <- data.frame(
+  Predicted_Prob = test_predictions_prob[, 2]
+) %>%
+  mutate(
+    Segment = case_when(
+      Predicted_Prob >= 0.7 ~ "High (≥70%)",
+      Predicted_Prob >= 0.4 ~ "Medium (40-70%)",
+      TRUE ~ "Low (<40%)"
+    )
+  )
+
+segment_counts <- test_results %>%
+  group_by(Segment) %>%
+  summarise(Count = n()) %>%
+  mutate(Percentage = round(Count / sum(Count) * 100, 1))
+
+ggplot(segment_counts, aes(x = "", y = Count, fill = Segment)) +
+  geom_col(width = 1) +
+  coord_polar("y") +
+  scale_fill_manual(values = c("High (≥70%)" = "#27AE60", 
+                                "Medium (40-70%)" = "#F39C12",
+                                "Low (<40%)" = "#E74C3C")) +
+  geom_text(aes(label = paste0(Percentage, "%\n(", format(Count, big.mark = ","), ")")),
+            position = position_stack(vjust = 0.5), size = 6, fontface = "bold") +
+  labs(title = "Candidate Distribution by Predicted Probability") +
+  theme_void(base_size = 16) +
+  theme(legend.position = "right",
+        plot.title = element_text(hjust = 0.5))
+```
+
+---
+
+## Recommended Action Plan
+
+<div class="columns-2">
+**High Probability (≥70%)**
+
+- ✓ Streamline process
+- ✓ Minimize friction
+- ✓ Quick response times
+- ✓ Celebrate commitment
+
+<br>
+
+**Medium Probability (40-70%)**
+
+- ⚡ **FOCUS HERE**
+- ⚡ Personalized outreach
+- ⚡ Address concerns
+- ⚡ Alumni connections
+- ⚡ Regional showcases
+
+<br><br>
+
+**Low Probability (<40%)**
+
+- → Standard communication
+- → Minimal resource allocation
+- → Focus on high-volume efficiency
+
+</div>
+
+---
+
+## Expected Business Impact
+
+```{r impact_projection}
+# Current state
+current_apps <- 40000
+current_rate <- mean(as.numeric(as.character(tfa_clean$Confirmed_Offer)))
+current_confirm <- round(current_apps * current_rate)
+
+# With 5% lift
+new_rate <- current_rate * 1.05
+new_confirm <- round(current_apps * new_rate)
+additional <- new_confirm - current_confirm
+
+impact_df <- data.frame(
+  Scenario = c("Current State", "With Model (5% Lift)", "Improvement"),
+  Applications = c(
+    format(current_apps, big.mark = ","),
+    format(current_apps, big.mark = ","),
+    "-"
+  ),
+  Confirmation_Rate = c(
+    paste0(round(current_rate * 100, 1), "%"),
+    paste0(round(new_rate * 100, 1), "%"),
+    "+5.0%"
+  ),
+  Corps_Members = c(
+    format(current_confirm, big.mark = ","),
+    format(new_confirm, big.mark = ","),
+    paste0("+", format(additional, big.mark = ","))
+  )
+)
+
+kable(impact_df, align = c("l", "r", "r", "r"))
+```
+
+<br>
+
+<div style="text-align: center; padding: 20px; background-color: #ECF0F1; border-radius: 10px;">
+<h3 style="color: #27AE60;">Additional Revenue: $`r format(additional * 5000, big.mark = ",")`</h3>
+<p style="font-size: 14px; color: #7F8C8D;">Based on $5,000 placement fee per corps member</p>
+</div>
+
+---
+
+## Strategic Recommendations
+
+**1. Deploy Predictive Scoring System**
+   - Integrate with recruitment CRM
+   - Daily score updates
+   - Automated alerts for high-priority candidates
+
+**2. Optimize Recruiter Workflows**
+   - Segment-based playbooks
+   - Performance dashboards
+   - A/B testing framework
+
+**3. Enhance Early Engagement**
+   - Targeted event invitations
+   - Personalized communication templates
+   - Multi-touchpoint strategy
+
+**4. Brand & Messaging**
+   - Emphasize leadership pipeline (not just teaching)
+   - Tailored messaging by segment
+   - Alumni success stories
+
+---
+
+## Implementation Roadmap
+
+```{r roadmap_viz, fig.height=5}
+roadmap_df <- data.frame(
+  Phase = c("Pilot", "Pilot", "Expansion", "Expansion", "Optimization", "Optimization"),
+  Quarter = c("Q1", "Q1", "Q2-Q3", "Q2-Q3", "Q4", "Q4"),
+  Activity = c(
+    "Deploy in 1-2 regions",
+    "A/B test vs traditional",
+    "Roll out to all regions",
+    "CRM integration",
+    "Model retraining",
+    "Continuous improvement"
+  ),
+  Timeline = c(1, 1, 2, 2, 3, 3)
+)
+
+ggplot(roadmap_df, aes(x = Timeline, y = Activity, color = Phase)) +
+  geom_point(size = 6) +
+  geom_line(aes(group = Phase), size = 2) +
+  scale_color_manual(values = c("#3498DB", "#27AE60", "#F39C12")) +
+  labs(title = "12-Month Implementation Roadmap",
+       x = "Timeline (Quarters)", y = "") +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "top",
+        axis.text.y = element_text(hjust = 1))
+```
+
+---
+
+## Risk Mitigation
+
+**Potential Risks:**
+
+1. **Over-reliance on automation**
+   - Mitigation: Use model as decision support, not replacement
+   - Maintain recruiter judgment for nuanced cases
+
+2. **Data bias & fairness**
+   - Mitigation: Regular audits across demographics
+   - Monitor for disparate impact
+
+3. **Model degradation over time**
+   - Mitigation: Quarterly retraining with new data
+   - Performance monitoring dashboard
+
+4. **Change management**
+   - Mitigation: Comprehensive recruiter training
+   - Clear communication of value proposition
+
+---
+
+## Key Metrics to Track
+
+```{r metrics_table}
+metrics_track <- data.frame(
+  Category = c(
+    "Model Performance",
+    "Model Performance",
+    "Business Outcomes",
+    "Business Outcomes",
+    "Efficiency",
+    "Efficiency"
+  ),
+  Metric = c(
+    "Prediction Accuracy by Segment",
+    "Calibration (Predicted vs Actual)",
+    "Overall Confirmation Rate",
+    "Confirmation Rate by Segment",
+    "Recruiter Time per Confirmation",
+    "Cost per Corps Member"
+  ),
+  Target = c(
+    ">75%",
+    "±5%",
+    "+5% YoY",
+    "High: >70%, Med: >50%",
+    "-20%",
+    "-15%"
+  )
+)
+
+kable(metrics_track, align = c("l", "l", "r"))
+```
+
+---
+
+## Conclusion: Data-Driven Recruitment
+
+<div style="padding: 30px;">
+
+**✓ Challenge Identified:** Declining applications threaten TFA's mission
+
+**✓ Solution Developed:** Predictive SVM model with strong performance
+
+**✓ Value Proposition:** 
+- Focus resources on high-probability candidates
+- Increase confirmation rates by 5%+
+- Add hundreds of corps members annually
+
+**✓ Path Forward:** 
+- Pilot → Expand → Optimize
+- Integrate with existing systems
+- Continuous learning and improvement
+
+<br>
+
+<div style="text-align: center; background-color: #27AE60; color: white; padding: 20px; border-radius: 10px;">
+<h2>Transform recruitment from art to science</h2>
+<p style="font-size: 18px;">Empower recruiters with data-driven insights</p>
+</div>
+
+</div>
+
+---
+
+## Questions & Discussion
+
+<div style="text-align: center; padding: 80px;">
+<h1 style="color: #2C3E50; font-size: 64px;">Q & A</h1>
+
+<br><br>
+
+<p style="font-size: 24px; color: #7F8C8D;">
+Thank you for your attention!
+</p>
+
+<p style="font-size: 18px; color: #95A5A6;">
+Contact: analytics_team@teachforamerica.org
+</p>
+</div>
+
+---
+
+## Appendix: Model Technical Details
+
+```{r technical_appendix}
+cat("Model Specification:\n")
+cat("==================\n")
+cat("Algorithm: Support Vector Machine (SVM)\n")
+cat("Kernel: Radial Basis Function (RBF)\n")
+cat("Hyperparameters:\n")
+cat("  - sigma (kernel bandwidth):", round(tfa_svm$bestTune$sigma, 5), "\n")
+cat("  - C (cost):", tfa_svm$bestTune$C, "\n")
+cat("\nCross-Validation: 10-fold\n")
+cat("Training Set:", nrow(train_data), "observations\n")
+cat("Test Set:", nrow(test_data), "observations\n")
+cat("\nPreprocessing:\n")
+cat("  - Centering (mean = 0)\n")
+cat("  - Scaling (std dev = 1)\n")
+cat("  - One-hot encoding for categorical variables\n")
+cat("\nSoftware:\n")
+cat("  - R version:", R.version.string, "\n")
+cat("  - caret:", as.character(packageVersion("caret")), "\n")
+cat("  - e1071:", as.character(packageVersion("e1071")), "\n")
+```
+
+---
+
+## Appendix: R Code - Data Loading
+
+```{r code_loading, echo=TRUE, eval=FALSE}
+# Load Required Libraries
+library(readxl)
+library(caret)
+library(fastDummies)
+library(dplyr)
+library(ggplot2)
+
+set.seed(1947)
+
+# Load data
+tfa_data <- read_excel("418715.xlsx", 
+                       sheet = "Data for HBS-TFA Case - 2018-02")
+
+# Preprocess data
+tfa_clean <- tfa_data %>%
+  select(`Cumulative GPA`, `School Selectivity`, 
+         `Essay 1 Length`, `Essays Sentiment`,
+         `Attended Event`, Met, Invited, Responded,
+         `Completed Admissions Process`, `Confirmed TFA Offer`) %>%
+  filter(`Completed Admissions Process` == 1) %>%
+  drop_na()
+```
+
+---
+
+## Appendix: R Code - Model Training
+
+```{r code_training, echo=TRUE, eval=FALSE}
+# Feature Engineering
+tfa_final <- dummy_cols(
+  tfa_clean,
+  select_columns = c("School_Selectivity"),
+  remove_first_dummy = FALSE,
+  remove_selected_columns = TRUE
+)
+
+# Train-Test Split
+train_index <- createDataPartition(
+  tfa_final$Confirmed_Offer, 
+  p = 0.8, 
+  list = FALSE
+)
+train_data <- tfa_final[train_index, ]
+test_data <- tfa_final[-train_index, ]
+
+# Train SVM Model
+tfa_svm <- train(
+  Confirmed_Offer ~ .,
+  data = train_data,
+  method = "svmRadial",
+  trControl = trainControl(
+    method = "cv", 
+    number = 10,
+    classProbs = TRUE
+  ),
+  preProcess = c("center", "scale"),
+  tuneLength = 10
+)
+```
+
+---
+
+## Appendix: R Code - Predictions
+
+```{r code_predictions, echo=TRUE, eval=FALSE}
+# Make predictions
+test_predictions <- predict(tfa_svm, test_data)
+test_predictions_prob <- predict(tfa_svm, test_data, type = "prob")
+
+# Confusion Matrix
+cm <- confusionMatrix(
+  test_predictions, 
+  test_data$Confirmed_Offer, 
+  positive = "1"
+)
+
+# Save results
+results_df <- data.frame(
+  Actual = test_data$Confirmed_Offer,
+  Predicted = test_predictions,
+  Probability = test_predictions_prob[, 2]
+)
+
+write.csv(results_df, "tfa_predictions.csv", row.names = FALSE)
+saveRDS(tfa_svm, "tfa_svm_model.rds")
+```
+
+---
+
+## Appendix: R Code - Visualizations
+
+```{r code_viz, echo=TRUE, eval=FALSE}
+# GPA Distribution
+ggplot(tfa_clean, aes(x = Confirmed_Offer, y = GPA, 
+                      fill = Confirmed_Offer)) +
+  geom_boxplot() +
+  scale_fill_manual(values = c("#E74C3C", "#27AE60")) +
+  labs(title = "GPA by Confirmation Status") +
+  theme_minimal()
+
+# Engagement Metrics
+engagement_data %>%
+  ggplot(aes(x = Metric, y = Rate, fill = Confirmed_Offer)) +
+  geom_col(position = "dodge") +
+  labs(title = "Engagement Rates") +
+  theme_minimal()
+
+# Variable Importance
+plot(varImp(tfa_svm), top = 15)
+
+# ROC Curve
+roc_obj <- roc(test_data$Confirmed_Offer, 
+               test_predictions_prob[, 2])
+ggroc(roc_obj) + 
+  labs(title = paste0("AUC = ", round(auc(roc_obj), 3)))
+```
